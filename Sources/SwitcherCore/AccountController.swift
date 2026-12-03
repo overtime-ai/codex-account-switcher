@@ -175,6 +175,16 @@ open class AccountController {
         isMutating = true
         defer { isMutating = false }
         do {
+            // A login made in Codex outside Switcher is saved first, so the handoff never refuses or loses it.
+            if await store.activeCredentialExists() {
+                let identity = try await codex.readIdentity(profileHome: await store.activeCodexHome())
+                if accounts.first(where: { $0.id == activeAccountID }).map(identity.matches) != true {
+                    try await store.registerActiveIdentity(identity)
+                    apply(try await store.loadRegistry())
+                    activeIdentityConfirmed = true
+                    guard id != activeAccountID else { return }
+                }
+            }
             try await switchService.switchAccount(to: id)
             apply(try await store.loadRegistry())
             activeIdentityConfirmed = true
