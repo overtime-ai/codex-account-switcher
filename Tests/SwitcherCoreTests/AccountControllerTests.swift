@@ -81,6 +81,33 @@ struct AccountControllerTests {
         #expect(fixture.model.activeAccountID == id)
     }
 
+    @Test func switchingRegistersALoginMadeOutsideSwitcher() async throws {
+        let fixture = try ControllerFixture(client: FileIdentityClient())
+        defer { fixture.clean() }
+        var ids: [String: UUID] = [:]
+        for email in ["stale@example.test", "target@example.test"] {
+            let id = UUID()
+            ids[email] = id
+            let home = try await fixture.store.createProfileDirectory(id: id)
+            try Data(email.utf8).write(to: home.appendingPathComponent("auth.json"))
+            try await fixture.store.addProfile(AccountProfile(id: id, displayName: email, email: email, accountID: nil, createdAt: Date()))
+        }
+        try await fixture.store.commitActiveAccountID(ids["stale@example.test"]!)
+        try Data("outside@example.test".utf8).write(to: fixture.active.appendingPathComponent("auth.json"))
+        await fixture.model.start()
+        #expect(!fixture.model.activeIdentityConfirmed)
+
+        await fixture.model.switchAccount(to: ids["target@example.test"]!)
+
+        #expect(fixture.model.visibleError == nil)
+        #expect(fixture.model.activeAccountID == ids["target@example.test"])
+        let outside = try #require(fixture.model.accounts.first { $0.email == "outside@example.test" })
+        let saved = await fixture.store.profileHome(id: outside.id).appendingPathComponent("auth.json")
+        #expect(try String(contentsOf: saved, encoding: .utf8) == "outside@example.test")
+        let stale = await fixture.store.profileHome(id: ids["stale@example.test"]!).appendingPathComponent("auth.json")
+        #expect(try String(contentsOf: stale, encoding: .utf8) == "stale@example.test")
+    }
+
     @Test func refreshKeepsLastGoodUsageWhenTheServerFails() async throws {
         let fixture = try ControllerFixture()
         defer { fixture.clean() }
@@ -90,7 +117,7 @@ struct AccountControllerTests {
         await fixture.model.waitForWeeklyUsageRefresh()
         let id = try #require(fixture.model.activeAccountID)
         #expect(fixture.model.usageStates[id]?.displayedUsage?.remainingPercent == 72)
-        await fixture.client.failUsage()
+        await (fixture.client as! FixtureClient).failUsage()
         fixture.model.refreshWeeklyUsage()
         await fixture.model.waitForWeeklyUsageRefresh()
         #expect(fixture.model.usageStates[id]?.displayedUsage?.remainingPercent == 72)
@@ -139,14 +166,14 @@ private struct ControllerFixture {
     let root: URL
     let active: URL
     let store: AccountStore
-    let client: FixtureClient
+    let client: any AccountClient
     let model: AccountController
-    init() throws {
+    init(client: any AccountClient = FixtureClient()) throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent("switcher-core-test-\(UUID())")
         active = root.appendingPathComponent("active")
         try FileManager.default.createDirectory(at: active, withIntermediateDirectories: true)
         store = AccountStore(baseURL: root.appendingPathComponent("store"), activeHomeURL: active)
-        client = FixtureClient()
+        self.client = client
         model = AccountController(store: store, codex: client,
             switchService: SwitchService(desktop: FixtureDesktop(), store: store, codex: client))
     }
@@ -169,6 +196,15 @@ private actor FixtureClient: AccountClient {
     func login(profileHome: URL) async throws -> AccountIdentity {
         throw CodexClientError.loginFailed("Fixture login is disabled.")
     }
+}
+
+// Identity is the email stored as the fixture auth.json contents.
+private struct FileIdentityClient: AccountClient {
+    func readIdentity(profileHome: URL) async throws -> AccountIdentity {
+        AccountIdentity(accountID: nil, email: try String(contentsOf: profileHome.appendingPathComponent("auth.json"), encoding: .utf8))
+    }
+    func readWeeklyUsage(profileHome: URL) async throws -> WeeklyUsage { throw CodexClientError.weeklyUsageUnavailable }
+    func login(profileHome: URL) async throws -> AccountIdentity { throw CodexClientError.loginFailed("Fixture login is disabled.") }
 }
 
 private struct FixtureDesktop: DesktopControlling {
